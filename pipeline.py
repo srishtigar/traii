@@ -1,6 +1,7 @@
 # pipeline.py
 """
 Main pipeline (modular + in-memory) — deterministic and filter-aware.
+Now supports fabric background selection and optional color tinting.
 """
 
 import io, base64, hashlib, random
@@ -11,6 +12,7 @@ from PIL import Image, ImageFilter, ImageDraw, ImageFont
 from stitch_types import WILCOM_STITCH_COLORS, STITCH_TYPES
 from stitch_plan import simulate_thread_texture
 from stitch_counter import count_stitches
+from fabric_handler import add_fabric_to_stitched_image
 
 # parameters same as original
 RESIZE_SCALE = 0.75
@@ -87,15 +89,19 @@ def make_vertical_legend(usage, h):
         y += LEGEND_ITEM_H
     return legend
 
-def run_pipeline(input_path: str, allowed_stitches = None):
+def run_pipeline(input_path: str, allowed_stitches = None, fabric_type = None, hex_color = None):
     """
     input_path: path to uploaded image (temporary)
     allowed_stitches: None => include all; [] => user explicitly selected none -> return 0
+    fabric_type: Name of fabric to use as background (e.g., "chiffon_sunlight", "velvet", "chiffon")
+                 None or "none" => no fabric background
+    hex_color: Optional hex color code to tint the fabric (e.g., "#FF0000").
     """
     # Explicit: if frontend supplied an empty list -> user selected nothing -> return zero
     if allowed_stitches is not None and len(allowed_stitches) == 0:
         return {"timestamp": datetime.utcnow().isoformat()+"Z",
-                "stitches": [], "total_estimated_stitches": 0, "images": {}}
+                "stitches": [], "total_estimated_stitches": 0, "images": {},
+                "fabric_used": fabric_type if fabric_type else "None"}
 
     # Deterministic seed from image content
     with open(input_path, "rb") as f:
@@ -129,17 +135,29 @@ def run_pipeline(input_path: str, allowed_stitches = None):
     # 4) thread sim (use local rng)
     stitched, segs = simulate_thread_texture(flat, contours, choose_stitch_type, rng)
 
+    # 5) Apply fabric background if requested
+    if fabric_type and fabric_type != "none":
+        # Pass the hex_color to the fabric handler
+        stitched = add_fabric_to_stitched_image(stitched, fabric_type, hex_color)
+    
     stitched_full = Image.new("RGBA", (w + legend.width, max(h, legend.height)), (255,255,255,255))
     stitched_full.paste(stitched, (0,0)); stitched_full.paste(legend, (w,0))
 
-    # 5) counting (respect allowed_stitches)
+    # 6) counting (respect allowed_stitches)
     counts = count_stitches(segs, allowed_stitches)
 
     # return data
+    background_info = fabric_type
+    if hex_color:
+        background_info = f"{fabric_type} (Tinted: {hex_color})"
+    elif fabric_type is None:
+        background_info = "None"
+        
     return {
         "timestamp": datetime.utcnow().isoformat()+"Z",
         "stitches": counts["stitches"],
         "total_estimated_stitches": counts["total_estimated_stitches"],
+        "fabric_used": background_info,
         "images": {
             "flat_with_legend": image_to_base64(combined),
             "stitched_with_legend": image_to_base64(stitched_full)
