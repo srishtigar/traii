@@ -69,6 +69,9 @@ from fabric_handler import (
 # Initialize FastAPI app
 app = FastAPI(title="Embroidery Converter API v2.0 - Integrated")
 
+# Initialize Session Manager
+session_manager = SessionManager()
+
 # CORS middleware
 app.add_middleware(
     CORSMiddleware,
@@ -213,6 +216,7 @@ class EmbroideryProcessRequest(BaseModel):
 class EmbroideryProcessResponse(BaseModel):
     """Response model for embroidery processing"""
     success: bool
+    session_id: str # Added for session tracking
     timestamp: str
     stitches: List[StitchCountItem]
     total_estimated_stitches: int
@@ -272,6 +276,7 @@ async def list_available_fabrics():
 
 @app.post("/embroidery/process-with-fabric", response_model=EmbroideryProcessResponse)
 async def process_embroidery_with_fabric(
+    session_id: str = Form(...), # Added session_id as a required form parameter
     image: UploadFile = File(...),
     fabric_type: Optional[str] = Form(None),
     hex_color: Optional[str] = Form(None),
@@ -283,6 +288,7 @@ async def process_embroidery_with_fabric(
     Lines 297-403: New endpoint for embroidery processing with fabric backgrounds
     
     Args:
+        session_id: The unique session ID for the current user's process.
         image: The embroidery image file to process
         fabric_type: Fabric type ("chiffon_sunlight", "velvet", "chiffon", "solid", "none")
         hex_color: Optional hex color code for tinting fabric or solid background (e.g., "#FF0000")
@@ -292,6 +298,16 @@ async def process_embroidery_with_fabric(
         Processed embroidery with stitch counts and preview images
     """
     temp_path = None
+    
+    # 1. Validate Session ID
+    if not session_manager.is_valid_session(session_id):
+        logger.error(f"Invalid session ID provided: {session_id}")
+        raise HTTPException(status_code=400, detail="Invalid or expired session ID.")
+
+    # 2. Retrieve session data (optional, but good practice)
+    session_data = session_manager.get_session_data(session_id)
+    logger.info(f"Processing request for session: {session_id}. Data: {session_data}")
+    
     try:
         # Validate file type
         if not image.content_type or not image.content_type.startswith("image/"):
@@ -302,8 +318,9 @@ async def process_embroidery_with_fabric(
         upload_dir.mkdir(parents=True, exist_ok=True)
         
         # Save uploaded file
+        # Use session_id for file naming to link output to session
         timestamp = int(time.time() * 1000)
-        filename = f"embroidery_{timestamp}_{image.filename}"
+        filename = f"embroidery_{session_id}_{timestamp}_{image.filename}"
         temp_path = upload_dir / filename
         
         with open(temp_path, "wb") as f:
@@ -345,8 +362,9 @@ async def process_embroidery_with_fabric(
         output_dir = Path("outputs/embroidery")
         output_dir.mkdir(parents=True, exist_ok=True)
         
-        flat_filename = f"flat_{timestamp}.png"
-        stitched_filename = f"stitched_{timestamp}.png"
+        # Use session_id in output filenames
+        flat_filename = f"flat_{session_id}_{timestamp}.png"
+        stitched_filename = f"stitched_{session_id}_{timestamp}.png"
         
         flat_path = output_dir / flat_filename
         stitched_path = output_dir / stitched_filename
@@ -374,6 +392,7 @@ async def process_embroidery_with_fabric(
         
         return EmbroideryProcessResponse(
             success=True,
+            session_id=session_id, # Return the session_id
             timestamp=result["timestamp"],
             stitches=stitch_items,
             total_estimated_stitches=result["total_estimated_stitches"],
