@@ -33,10 +33,15 @@ Image.MAX_IMAGE_PIXELS = None  # Remove the limit entirely (or set to a larger v
 
 # Define available fabric types and their image paths (RELATIVE to this file)
 FABRIC_TYPES = {
-    "chiffon_sunlight": "fabrics/chiffon_sunlight.jpg",
-    "velvet": "fabrics/velvet.jpg",
-    "chiffon": "fabrics/chiffon.jpg"
-}
+    # Assuming the user will use the new V2 textures, which are the best for this application
+    "chiffon_sunlight": "fabrics/chiffon_sunlight_texture_refined.png",
+    "velvet": "fabrics/velvet_texture_refined.png",
+    "chiffon": "fabrics/chiffon_texture_refined.png"
+    #"chiffon_sunlight": "fabrics/chiffon_sunlight.jpg",
+    #"velvet": "fabrics/velvet.jpg",
+    #"chiffon": "fabrics/chiffon.jpg"
+} 
+
 
 def get_available_fabrics():
     """
@@ -97,21 +102,13 @@ def tint_fabric(fabric_img, hex_color):
         # 2. Create a solid color image of the same size
         color_img = Image.new("RGB", fabric_img.size, hex_color)
         
-        # 3. Create a white base image
-        white_base = Image.new("RGB", fabric_img.size, "#FFFFFF")
-        
-        # 4. Use the grayscale image as a mask to blend the color_img onto the white_base.
-        # This is a common technique to apply a color while preserving the texture's luminosity.
-        # The darker parts of the grayscale image will show more of the color_img,
-        # and the lighter parts will show more of the white_base.
-        # To invert this (so darker parts of the texture are darker color), we need to invert the mask.
-        
-        # Invert the luminosity mask (255 - L)
+        # 3. Invert the luminosity mask (255 - L). This mask will be bright in the shadows and dark in the highlights.
         inverted_l = ImageChops.invert(fabric_l)
         
-        # Composite the color image over the white base using the inverted luminosity as the mask.
-        # This is equivalent to a "Color" blend mode over a white base, which preserves texture.
-        tinted_fabric = Image.composite(color_img, white_base, inverted_l.convert("L"))
+        # 4. Composite the color image over the original fabric image (converted to RGB).
+        # The original code used a solid white base, which caused the texture to be lost.
+        # By using the original fabric image as the base, we preserve the texture's detail.
+        tinted_fabric = Image.composite(color_img, fabric_img.convert("RGB"), inverted_l)
         
         # Restore the alpha channel if the original fabric had one
         if fabric_img.mode == "RGBA":
