@@ -1,204 +1,418 @@
 #!/usr/bin/env python3
 """
-Embroidery Stitch Count API (Flask + HTML frontend)
-- Works with modular pipeline (stitch_types, stitch_plan, stitch_counter)
-- Supports fabric background selection and solid color background selection
-- No local file saving
-- Deterministic results (same image = same count)
+EMBROIDERY CONVERTER API v2.0 - INTEGRATED WITH FABRIC HANDLING
+Merged Flask embroidery endpoints into FastAPI structure
 """
 
-import os
+import logging
+import json
+from pathlib import Path
+from typing import Optional, List, Dict, Any
 from datetime import datetime
-from flask import Flask, request, jsonify, render_template_string
-from werkzeug.utils import secure_filename
-from pipeline import run_pipeline
-from stitch_types import STITCH_TYPES
-from fabric_handler import get_available_fabrics
+import os
+import base64
+from typing import Union
+import time 
+import cv2
+import numpy as np
+from sklearn.cluster import KMeans
 
-app = Flask(__name__)
-app.config["UPLOAD_FOLDER"] = "uploads"
-os.makedirs(app.config["UPLOAD_FOLDER"], exist_ok=True)
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
 
-# ---------------------------------------------
-# Simple HTML Frontend
-# ---------------------------------------------
-HTML_PAGE = """
-<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <title>Embroidery Stitch Counter</title>
-  <style>
-    body { font-family: Arial, sans-serif; background: #fafafa; margin: 40px; color: #222; }
-    h2 { color: #2a2a2a; }
-    .container { display: flex; gap: 40px; }
-    .form-area, .result-area { flex: 1; background: white; padding: 20px; border-radius: 10px; box-shadow: 0 2px 6px rgba(0,0,0,0.1); }
-    .checkbox-grid { columns: 2; }
-    .fabric-select { margin: 15px 0; }
-    .fabric-select label { font-weight: bold; display: block; margin-bottom: 5px; }
-    .fabric-select select { padding: 8px; width: 100%; border: 1px solid #ccc; border-radius: 4px; }
-    .color-select-group { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
-    .color-select-group label { font-weight: normal; }
-    .color-select-group input[type="color"] { width: 50px; height: 30px; padding: 0; border: none; cursor: pointer; }
-    .result-area img { max-width: 100%; margin-top: 10px; border-radius: 6px; }
-    button { padding: 10px 20px; border: none; background: #4CAF50; color: white; font-weight: bold; border-radius: 5px; cursor: pointer; }
-    button:hover { background: #45a049; }
-    #result-box { font-size: 16px; margin-top: 10px; white-space: pre-wrap; }
-  </style>
-</head>
-<body>
-  <h2>Embroidery Stitch Counter</h2>
-  <div class="container">
-    <div class="form-area">
-      <form id="uploadForm" enctype="multipart/form-data">
-        <label>Upload Image:</label><br><br>
-        <input type="file" name="image" accept="image/*" required><br><br>
-        
-        <div class="fabric-select">
-          <label>Select Fabric Background:</label>
-          <select id="fabricSelect" name="fabric_type">
-            <option value="none">None (No Fabric)</option>
-            {% for fabric in fabrics %}
-            <option value="{{ fabric }}">{{ fabric.replace('_', ' ').title() }}</option>
-            {% endfor %}
-          </select>
-          
-          <div class="color-select-group">
-            <input type="checkbox" id="useColorCheckbox" name="use_color">
-            <label for="useColorCheckbox">Use Solid Color:</label>
-            <input type="color" id="colorPicker" name="hex_color" value="#FFFFFF">
-          </div>
-        </div>
-        
-        <label><b>Select Stitch Types:</b></label>
-        <div class="checkbox-grid">
-          {% for s in stitches %}
-            <label><input type="checkbox" name="stitch_types[]" value="{{ s }}"> {{ s }}</label><br>
-          {% endfor %}
-        </div><br>
-        <button type="submit">Generate Stitch Count</button>
-      </form>
-    </div>
+from fastapi import FastAPI, File, UploadFile, HTTPException, Query, Form
+from fastapi.responses import FileResponse, Response, JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from fastapi.staticfiles import StaticFiles
+import numpy as np
+import cv2
+from PIL import Image
+from dotenv import load_dotenv
 
-    <div class="result-area">
-      <h3>Result</h3>
-      <div id="result-box">Upload an image and click Generate.</div>
-      <div id="img-preview"></div>
-    </div>
-  </div>
+# Existing imports from the original FastAPI project
+from rmbg_api.rmbg import RemoveBgAPI
+from rmbg_huggingface.client import build_chain
+from rmbg_huggingface.bgremover import EmbroideryBackgroundRemover
+from rmbg_huggingface.bmptoimg import convert_to_png_if_needed
+from config import Config
+from session_manager import SessionManager
+from stitch_config.pipeline import run_pipeline
+from stitch_config.stitch_patterns import apply_stitch_pattern
+from image_preprocessing.color_utils import classify_color_detailed
+from image_preprocessing.color_extraction import (
+    extract_colors_professional,
+    ColorExtractor,
+    quantize_to_exact_palette
+)
+from image_preprocessing.color_modifier import (
+    apply_user_color_modifications,
+    replace_colors_in_image
+)
+from image_preprocessing.color_utils import (
+    rgb_to_hex, bgr_to_rgb, hex_to_rgb, rgb_to_bgr, 
+    get_color_name, classify_color_smart, classify_color_simple
+)
+from svg_converter import SVGGenerator
 
-  <script>
-  const fabricSelect = document.getElementById('fabricSelect');
-  const useColorCheckbox = document.getElementById('useColorCheckbox');
-  const colorPicker = document.getElementById('colorPicker');
+# ===== NEW IMPORTS FOR FABRIC HANDLING =====
+# Lines 66-68: Added imports for fabric handling functionality
+from fabric_handler import (
+    get_available_fabrics, 
+    add_fabric_to_stitched_image,
+    composite_embroidery_on_fabric
+)
 
-  // Logic to enable/disable color picker and fabric select
-  // We no longer disable the fabric select, as we want to allow tinting.
-  useColorCheckbox.addEventListener('change', () => {
-      const isColorSelected = useColorCheckbox.checked;
-      // We keep the color picker enabled, but the checkbox indicates if the color should be used for tinting.
-      // colorPicker.disabled = !isColorSelected;
-  });
+# Initialize FastAPI app
+app = FastAPI(title="Embroidery Converter API v2.0 - Integrated")
 
-  document.getElementById('uploadForm').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const formData = new FormData(e.target);
-      
-      // Custom logic to pass both fabric_type and hex_color
-      // fabric_type is already in formData.
-      // hex_color is already in formData if the input has a name attribute.
-      
-      // We only need to ensure the hex_color is passed if the checkbox is checked.
-      // Since the color picker is always enabled, we need to check the checkbox state.
-      if (!useColorCheckbox.checked) {
-          // If the user does not want to use a color, we remove the hex_color from the form data
-          // to ensure the backend knows not to tint the fabric.
-          formData.delete('hex_color');
-      }
-      
-      document.getElementById("result-box").innerText = "Processing...";
-      const resp = await fetch("/api/generate", { method: "POST", body: formData });
-      const data = await resp.json();
+# CORS middleware
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
-      if (data.error) {
-          document.getElementById("result-box").innerText = "❌ Error: " + data.error;
-          return;
-      }
+# Initialize Remove.bg API
+try:
+    rmbg_client = RemoveBgAPI()
+    logger.info("✓ Remove.bg API configured successfully")
+except ValueError as e:
+    rmbg_client = None
+    logger.warning(f"⚠ Remove.bg API not configured: {e}")
+    logger.warning("Will use local background remover as fallback")
+except Exception as e:
+    rmbg_client = None
+    logger.error(f"✗ Failed to initialize Remove.bg API: {e}")
 
-      let resText = `🧵 Total Estimated Stitches: ${data.total_estimated_stitches}\n`;
-      if (data.fabric_used) {
-          resText += `🎨 Background: ${data.fabric_used}\n`;
-      }
-      if (data.stitches.length > 0) {
-          resText += "\\nDetails:\\n";
-          data.stitches.forEach(s => {
-              resText += ` - ${s.stitch_type}: ${s.stitch_count}\\n`;
-          });
-      } else {
-          resText += "\\n(No stitch types selected)";
-      }
+def convert_to_json_serializable(obj):
+    """
+    Recursively convert numpy types to native Python types for JSON serialization.
+    """
+    if isinstance(obj, dict):
+        return {k: convert_to_json_serializable(v) for k, v in obj.items()}
+    elif isinstance(obj, list):
+        return [convert_to_json_serializable(item) for item in obj]
+    elif isinstance(obj, np.ndarray):
+        return convert_to_json_serializable(obj.tolist())
+    elif isinstance(obj, (np.int64, np.int32, np.int16, np.int8)):
+        return int(obj)
+    elif isinstance(obj, (np.float64, np.float32, np.float16)):
+        return float(obj)
+    elif isinstance(obj, np.bool_):
+        return bool(obj)
+    else:
+        return obj
 
-      document.getElementById("result-box").innerText = resText;
-      const imgDiv = document.getElementById("img-preview");
-      imgDiv.innerHTML = "";
-      if (data.images) {
-          if (data.images.stitched_with_legend) {
-              imgDiv.innerHTML += `<h4>Preview</h4><img src="${data.images.stitched_with_legend}" alt="stitched">`;
-          }
-      }
-  });
-  </script>
-</body>
-</html>
-"""
+logger.info("="*60)
+logger.info("EMBROIDERY CONVERTER API v2.0 - WITH FABRIC HANDLING")
+logger.info("="*60)
 
-@app.route("/")
-def index():
-    return render_template_string(HTML_PAGE, stitches=STITCH_TYPES, fabrics=get_available_fabrics())
+# ===== EXISTING PYDANTIC MODELS =====
+class BitmapUploadResponse(BaseModel):
+    success: bool
+    session_id: str
+    file_type: str = "bitmap"
+    width: int
+    height: int
+    format: str
+    colors: Optional[Dict] = None
+    svg_path: Optional[str] = None
+    preview_url: Optional[str] = None
+    removed_background_url: Optional[str] = None
+    error: Optional[str] = None
 
-@app.route("/api/generate", methods=["POST"])
-def generate():
+class MobileImageUploadResponse(BaseModel):
+    success: bool
+    session_id: str
+    file_type: str = "mobile"
+    original_size: Dict[str, int]
+    optimized_size: Dict[str, int]
+    colors: Optional[Dict] = None
+    svg_path: Optional[str] = None
+    preview_url: Optional[str] = None
+    removed_background_url: Optional[str] = None
+    error: Optional[str] = None
+
+class SketchUploadResponse(BaseModel):
+    success: bool
+    session_id: str
+    file_type: str = "sketch"
+    colors: Optional[Dict] = None
+    svg_path: Optional[str] = None
+    preview_url: Optional[str] = None
+    removed_background_url: Optional[str] = None
+    error: Optional[str] = None
+
+class ExtractedColorsResponse(BaseModel):
+    success: bool
+    session_id: str
+    colors: Dict
+    error: Optional[str] = None
+
+class ColorModificationRequest(BaseModel):
+    session_id: str
+    color_mappings: Dict[Union[str, int], str]
+    
+    class Config:
+        json_schema_extra = {
+            "example": {
+                "session_id": "abc123",
+                "color_mappings": {
+                    "0": "#0055ff",
+                    "#ff0000": "#00ff00"
+                }
+            }
+        }
+
+class ColorModificationResponse(BaseModel):
+    success: bool
+    session_id: str
+    modified_colors: Optional[Dict] = None
+    preview_modified_url: Optional[str] = None
+    timestamp: Optional[int] = None 
+
+class StitchTypeInfo(BaseModel):
+    name: str
+    color_name: str
+    rgb: List[int]
+
+class StitchTypesResponse(BaseModel):
+    stitch_types: List[StitchTypeInfo]
+
+class StitchCountItem(BaseModel):
+    stitch_type: str
+    color_name: str
+    stitch_count: int
+
+class StitchCountResponse(BaseModel):
+    timestamp: str
+    stitches: List[StitchCountItem]
+    total_estimated_stitches: int
+
+# ===== NEW PYDANTIC MODELS FOR FABRIC HANDLING =====
+# Lines 219-244: Added new models for fabric-related endpoints
+class FabricListResponse(BaseModel):
+    """Response model for available fabrics"""
+    success: bool
+    fabrics: List[str]
+    total_count: int
+
+class EmbroideryProcessRequest(BaseModel):
+    """Request model for embroidery processing with fabric"""
+    session_id: str
+    fabric_type: Optional[str] = None  # e.g., "chiffon_sunlight", "velvet", "chiffon", "solid", "none"
+    hex_color: Optional[str] = None  # Optional color for tinting or solid background
+    allowed_stitches: Optional[List[str]] = None  # List of allowed stitch types
+
+class EmbroideryProcessResponse(BaseModel):
+    """Response model for embroidery processing"""
+    success: bool
+    timestamp: str
+    stitches: List[StitchCountItem]
+    total_estimated_stitches: int
+    fabric_used: str
+    flat_with_legend_url: Optional[str] = None
+    stitched_with_legend_url: Optional[str] = None
+    error: Optional[str] = None
+
+# ===== EXISTING ENDPOINTS =====
+# (Keep all your existing endpoints here - /upload/bitmap, /upload/mobile, /upload/sketch, etc.)
+# For brevity, I'm showing the structure. You'll paste your existing endpoints here.
+
+@app.get("/")
+async def root():
+    return {
+        "message": "Embroidery Converter API v2.0 - Integrated with Fabric Handling",
+        "version": "2.0",
+        "endpoints": {
+            "existing": [
+                "/upload/bitmap",
+                "/upload/mobile",
+                "/upload/sketch",
+                "/extract-colors",
+                "/modify-colors",
+                "/stitch-types",
+                "/stitch-count"
+            ],
+            "new_fabric_endpoints": [
+                "/fabrics/list",
+                "/embroidery/process-with-fabric"
+            ]
+        }
+    }
+
+# ===== NEW FABRIC-RELATED ENDPOINTS =====
+
+@app.get("/fabrics/list", response_model=FabricListResponse)
+async def list_available_fabrics():
+    """
+    Get list of available fabric types for embroidery backgrounds.
+    
+    Lines 277-294: New endpoint to list available fabrics
+    """
     try:
-        if "image" not in request.files:
-            return jsonify({"error": "No image uploaded"}), 400
-
-        img_file = request.files["image"]
-        if img_file.filename == "":
-            return jsonify({"error": "Empty filename"}), 400
-
-        filename = secure_filename(img_file.filename)
-        upload_path = os.path.join(app.config["UPLOAD_FOLDER"], filename)
-        img_file.save(upload_path)
-
-        # Get list of selected stitch types
-        selected_stitches = request.form.getlist("stitch_types[]")
+        fabrics = get_available_fabrics()
+        logger.info(f"✓ Retrieved {len(fabrics)} available fabrics")
         
-        # Get selected fabric type
-        fabric_type = request.form.get("fabric_type", "none")
-        if fabric_type == "none":
-            fabric_type = None
-            
-        # Get selected hex color (only present if the checkbox was checked)
-        hex_color = request.form.get("hex_color")
-        
-        # Run pipeline with fabric and color selection
-        # We need to update run_pipeline to accept the hex_color argument
-        # For now, we'll pass it through and assume run_pipeline is updated to handle it.
-        result = run_pipeline(upload_path, selected_stitches, fabric_type, hex_color)
-
-        # Clean up uploaded file if you prefer (not strictly needed)
-        try:
-            os.remove(upload_path)
-        except Exception:
-            pass
-
-        return jsonify(result)
-
+        return FabricListResponse(
+            success=True,
+            fabrics=fabrics,
+            total_count=len(fabrics)
+        )
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        logger.error(f"Failed to retrieve fabrics: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
 
-# ---------------------------------------------
-# Main
-# ---------------------------------------------
+
+@app.post("/embroidery/process-with-fabric", response_model=EmbroideryProcessResponse)
+async def process_embroidery_with_fabric(
+    image: UploadFile = File(...),
+    fabric_type: Optional[str] = Form(None),
+    hex_color: Optional[str] = Form(None),
+    allowed_stitches: Optional[str] = Form(None)  # JSON string of list
+):
+    """
+    Process embroidery image with optional fabric background and color tinting.
+    
+    Lines 297-403: New endpoint for embroidery processing with fabric backgrounds
+    
+    Args:
+        image: The embroidery image file to process
+        fabric_type: Fabric type ("chiffon_sunlight", "velvet", "chiffon", "solid", "none")
+        hex_color: Optional hex color code for tinting fabric or solid background (e.g., "#FF0000")
+        allowed_stitches: JSON string of allowed stitch types (e.g., '["Run Stitch", "Satin Fill"]')
+    
+    Returns:
+        Processed embroidery with stitch counts and preview images
+    """
+    temp_path = None
+    try:
+        # Validate file type
+        if not image.content_type or not image.content_type.startswith("image/"):
+            raise HTTPException(status_code=400, detail="File must be an image.")
+        
+        # Create temporary directory
+        upload_dir = Path("uploads/embroidery")
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        
+        # Save uploaded file
+        timestamp = int(time.time() * 1000)
+        filename = f"embroidery_{timestamp}_{image.filename}"
+        temp_path = upload_dir / filename
+        
+        with open(temp_path, "wb") as f:
+            content = await image.read()
+            f.write(content)
+        
+        logger.info(f"✓ Saved uploaded image: {temp_path}")
+        
+        # Parse allowed_stitches if provided
+        parsed_allowed_stitches = None
+        if allowed_stitches:
+            try:
+                parsed_allowed_stitches = json.loads(allowed_stitches)
+                logger.info(f"✓ Allowed stitches: {parsed_allowed_stitches}")
+            except json.JSONDecodeError:
+                logger.warning(f"Invalid JSON for allowed_stitches: {allowed_stitches}")
+        
+        # Normalize fabric_type
+        if fabric_type and fabric_type.lower() in ["none", "", "null"]:
+            fabric_type = None
+        
+        # Normalize hex_color
+        if hex_color and hex_color.lower() in ["none", "", "null"]:
+            hex_color = None
+        
+        logger.info(f"Processing with fabric_type={fabric_type}, hex_color={hex_color}")
+        
+        # Run the embroidery pipeline with fabric support
+        result = run_pipeline(
+            input_path=str(temp_path),
+            allowed_stitches=parsed_allowed_stitches,
+            fabric_type=fabric_type,
+            hex_color=hex_color
+        )
+        
+        logger.info(f"✓ Pipeline completed: {result['total_estimated_stitches']} stitches")
+        
+        # Save result images to files for serving
+        output_dir = Path("outputs/embroidery")
+        output_dir.mkdir(parents=True, exist_ok=True)
+        
+        flat_filename = f"flat_{timestamp}.png"
+        stitched_filename = f"stitched_{timestamp}.png"
+        
+        flat_path = output_dir / flat_filename
+        stitched_path = output_dir / stitched_filename
+        
+        # Decode base64 images and save
+        if "flat_with_legend" in result["images"]:
+            flat_data = result["images"]["flat_with_legend"].split(",")[1]
+            with open(flat_path, "wb") as f:
+                f.write(base64.b64decode(flat_data))
+        
+        if "stitched_with_legend" in result["images"]:
+            stitched_data = result["images"]["stitched_with_legend"].split(",")[1]
+            with open(stitched_path, "wb") as f:
+                f.write(base64.b64decode(stitched_data))
+        
+        # Convert stitches to response format
+        stitch_items = [
+            StitchCountItem(
+                stitch_type=s["stitch_type"],
+                color_name=s["color_name"],
+                stitch_count=s["stitch_count"]
+            )
+            for s in result["stitches"]
+        ]
+        
+        return EmbroideryProcessResponse(
+            success=True,
+            timestamp=result["timestamp"],
+            stitches=stitch_items,
+            total_estimated_stitches=result["total_estimated_stitches"],
+            fabric_used=result["fabric_used"],
+            flat_with_legend_url=f"/outputs/embroidery/{flat_filename}",
+            stitched_with_legend_url=f"/outputs/embroidery/{stitched_filename}"
+        )
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Embroidery processing failed: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        # Optional: Clean up temporary file
+        if temp_path and temp_path.exists():
+            try:
+                temp_path.unlink()
+                logger.info(f"✓ Cleaned up temporary file: {temp_path}")
+            except Exception as e:
+                logger.warning(f"Failed to clean up {temp_path}: {e}")
+
+
+# Mount static directories for serving images
+app.mount("/outputs", StaticFiles(directory="outputs"), name="outputs")
+app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
+
+# ===== YOUR EXISTING ENDPOINTS GO HERE =====
+# Paste all your existing endpoints from the original FastAPI project:
+# - /upload/bitmap
+# - /upload/mobile
+# - /upload/sketch
+# - /extract-colors
+# - /modify-colors
+# - /stitch-types
+# - /stitch-count
+# etc.
+
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5000, debug=False)
+    import uvicorn
+    logger.info("Starting Embroidery Converter API v2.0 with Fabric Handling...")
+    uvicorn.run(app, host="0.0.0.0", port=8000)
